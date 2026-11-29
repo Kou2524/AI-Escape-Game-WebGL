@@ -1,0 +1,84 @@
+name: Deploy approved WebGL site
+
+on:
+  workflow_dispatch:
+    inputs:
+      approved_commit:
+        description: Full main commit SHA approved for publication
+        required: true
+        type: string
+      site_sha256:
+        description: Site SHA-256 from the approved local manifest
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: github-pages
+  cancel-in-progress: false
+
+jobs:
+  stage:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: read
+    steps:
+      - name: Validate approved commit
+        env:
+          APPROVED_COMMIT: ${{ inputs.approved_commit }}
+          SITE_SHA256: ${{ inputs.site_sha256 }}
+        run: |
+          [[ "$APPROVED_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$SITE_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$APPROVED_COMMIT" == "$GITHUB_SHA" ]]
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify website files against the approved manifest hash
+        env:
+          SITE_SHA256: ${{ inputs.site_sha256 }}
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import os
+          import pathlib
+          import sys
+
+          root = pathlib.Path('site')
+          if root.is_symlink() or not (root / 'index.html').is_file():
+              sys.exit('Expected site/index.html in the approved commit.')
+          entries = []
+          for item in root.rglob('*'):
+              if item.is_symlink() or not (item.is_file() or item.is_dir()):
+                  sys.exit(f'Invalid website entry: {item}')
+              if item.is_file():
+                  relative = item.relative_to(root).as_posix()
+                  if any(part.startswith('.') for part in relative.split('/')):
+                      sys.exit(f'Unexpected hidden website entry: {item}')
+                  entries.append((relative, hashlib.sha256(item.read_bytes()).hexdigest()))
+          inventory = ''.join(f'{digest}  {relative}\n' for relative, digest in sorted(entries))
+          if hashlib.sha256(inventory.encode('utf-8')).hexdigest() != os.environ['SITE_SHA256']:
+              sys.exit('Website files differ from the approved manifest.')
+          PY
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: site
+
+  deploy:
+    needs: stage
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy approved build
+        id: deployment
+        uses: actions/deploy-pages@v4
